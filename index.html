@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Zetor — Odklízení sněhu</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app">
+    <canvas id="gameCanvas" aria-label="Hra Zetor odklízení sněhu"></canvas>
+
+    <!-- Horní HUD -->
+    <header id="hud" class="hud hidden">
+      <div class="hud-card hud-progress">
+        <div class="hud-label-row">
+          <span id="levelName" class="hud-title">1. Dvůr u statku</span>
+          <span id="progressText" class="hud-value">0 %</span>
+        </div>
+        <div class="progress-track">
+          <div id="progressBar" class="progress-fill"></div>
+          <div id="goalMarker" class="goal-marker" title="Cíl: 90 %"></div>
+        </div>
+        <div class="hud-sub">Cíl: <strong id="goalText">90 %</strong> vyčištěné plochy</div>
+      </div>
+
+      <div class="hud-card hud-telemetry">
+        <div class="telemetry-item">
+          <span class="t-label">Čas</span>
+          <span id="timerText" class="t-value">00:00</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="t-label">Kvalt</span>
+          <span id="gearText" class="t-value gear-n">N</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="t-label">Radlice</span>
+          <span id="plowStateText" class="t-value plow-down">DOLE</span>
+        </div>
+        <div class="telemetry-item">
+          <span class="t-label">Úhel</span>
+          <span id="plowAngleText" class="t-value">■ 0°</span>
+        </div>
+      </div>
+
+      <div class="hud-actions">
+        <button id="btnBeacon" class="icon-btn active" title="Maják (B)" aria-label="Maják">🚨</button>
+        <button id="btnLights" class="icon-btn active" title="Světla (L)" aria-label="Světla">💡</button>
+        <button id="btnSound" class="icon-btn active" title="Zvuk (M)" aria-label="Zvuk">🔊</button>
+        <button id="btnRestart" class="icon-btn" title="Restartovat úroveň (R)" aria-label="Restartovat">🔄</button>
+        <button id="btnMenu" class="icon-btn" title="Menu" aria-label="Menu">☰</button>
+      </div>
+    </header>
+
+    <!-- Nápověda ovládání -->
+    <div id="controlsHint" class="controls-hint hidden">
+      <span><kbd>W</kbd><kbd>S</kbd> / <kbd>↑</kbd><kbd>↓</kbd> Jízda (dopředu / couvání)</span>
+      <span><kbd>A</kbd><kbd>D</kbd> / <kbd>←</kbd><kbd>→</kbd> Řízení</span>
+      <span><kbd>Mezerník</kbd> Radlice dolů / nahoru</span>
+      <span><kbd>Q</kbd><kbd>E</kbd> Natočení radlice</span>
+      <span><kbd>R</kbd> Restart</span>
+    </div>
+
+    <!-- Krátký toast pro tip -->
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- Úvodní obrazovka -->
+    <section id="titleScreen" class="overlay">
+      <div class="modal-card title-card">
+        <div class="badge-zetor">ZETOR 7245 • ZIMNÍ ÚDRŽBA</div>
+        <h1>Odklízení sněhu</h1>
+        <p class="subtitle">
+          Usedni za volant legendárního červeného Zetoru se <strong>zadní radlicí</strong>.
+          Nejlépe hrneš při <strong>couvání</strong>, nebo radlici natoč pomocí <kbd>Q</kbd>/<kbd>E</kbd>
+          a shrnuj sníh do strany ke krajnici!
+        </p>
+
+        <div class="level-picker" id="levelPicker"></div>
+
+        <div class="key-grid">
+          <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> nebo šipky — jízda a řízení</div>
+          <div><kbd>Mezerník</kbd> — spustit / zvednout zadní radlici</div>
+          <div><kbd>Q</kbd> / <kbd>E</kbd> — natočit radlici vlevo / vpravo</div>
+          <div><kbd>B</kbd> maják &nbsp;•&nbsp; <kbd>L</kbd> světla &nbsp;•&nbsp; <kbd>M</kbd> zvuk</div>
+        </div>
+
+        <button id="btnPlay" class="primary-btn">Vyrazit do sněhu</button>
+      </div>
+    </section>
+
+    <!-- Obrazovka dokončení úrovně -->
+    <section id="winScreen" class="overlay hidden">
+      <div class="modal-card win-card">
+        <div class="badge-zetor">ÚKOL SPLNĚN</div>
+        <h2 id="winTitle">Cesta je průjezdná!</h2>
+        <div id="winStars" class="stars">★★★</div>
+        <div class="win-stats">
+          <div><span>Vyčištěno</span><strong id="winCleared">92 %</strong></div>
+          <div><span>Čas</span><strong id="winTime">01:24</strong></div>
+          <div><span>Úroveň</span><strong id="winLevel">Dvůr u statku</strong></div>
+        </div>
+        <div class="win-buttons">
+          <button id="btnReplay" class="secondary-btn">Hrát znovu</button>
+          <button id="btnNext" class="primary-btn">Další úroveň</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script src="game.js"></script>
+</body>
+</html>
