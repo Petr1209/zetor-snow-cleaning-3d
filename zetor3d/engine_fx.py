@@ -1,10 +1,10 @@
 """
-Grafické efekty pro Zetor 7245 — Epic 3D edice.
-Obsahuje:
-- Per-pixel GLSL shader pro sníh (mikro-třpyt, subsurface modrý stín, mokrý asfalt)
-- Procedurální zimní sky dome se zasněženým horským horizontem
-- Měkké kontaktní stíny pod traktorem, radlicí, auty a stromy
-- Objemové kužely světlometů, pracovního světla a pouličních lamp
+Grafické efekty pro Zetor 7245 — Odklízení sněhu 3D.
+- Per-pixel GLSL shader pro sníh (dvojvrstvý třpyt krystalků, zimní SSS, mokrý asfalt,
+  dynamický dopad světla z majáku, světlometů a až 4 pouličních lamp)
+- Procedurální zasněžený horský horizont + zářící zimní slunce / měsíc
+- Měkké kontaktní stíny pod traktorem a zadní radlicí
+- Objemové kužely světlometů, pracovního světla a záře majáku
 """
 
 from __future__ import annotations
@@ -51,6 +51,8 @@ uniform float uTime;
 uniform float uLightsOn;
 uniform vec3 uTractorPos;
 uniform vec2 uTractorFwd;
+uniform int uLampCount;
+uniform vec3 uLamps[4];
 
 float hash21(vec2 p) {
     p = fract(p * vec2(123.34, 456.21));
@@ -64,47 +66,66 @@ void main() {
     vec3 L = normalize(uLightDir);
 
     float ndl = max(dot(N, L), 0.0);
-    // Jemný zimní subsurface scattering (modravý nádech ve stínu hlubokého sněhu)
-    float snowAmt = smoothstep(0.03, 0.16, vWorldPos.y);
-    float sss = pow(max(dot(V, -L + N * 0.45), 0.0), 2.5) * 0.16 * snowAmt;
+    float snowAmt = smoothstep(0.03, 0.14, vWorldPos.y);
+
+    // Zimní subsurface scattering (chladný modravý rozptyl světla v závějích)
+    float sss = pow(max(dot(V, -L + N * 0.45), 0.0), 2.3) * 0.18 * snowAmt;
+    // Jemný Fresnel lesk na hranách sněhových mantinelů
+    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.2) * 0.16 * snowAmt;
 
     vec3 diff = uLightColor * ndl;
-    vec3 amb = uAmbientColor + vec3(0.05, 0.09, 0.16) * (1.0 - ndl) * snowAmt;
+    vec3 amb = uAmbientColor + vec3(0.06, 0.10, 0.18) * (1.0 - ndl) * snowAmt;
 
-    // Specular: mokrý asfalt vs. třpytivý sníh
+    // Mokro-ledový lesk vyčištěného asfaltu
     vec3 H = normalize(L + V);
     float ndh = max(dot(N, H), 0.0);
-    float specAsphalt = pow(ndh, 28.0) * 0.28 * (1.0 - snowAmt);
+    float specAsphalt = pow(ndh, 32.0) * 0.34 * (1.0 - snowAmt);
 
-    // Procedurální mikro-třpyt krystalků sněhu
-    vec2 cell = floor(vWorldPos.xz * 7.5);
-    float r = hash21(cell);
-    float glint = pow(max(dot(N, normalize(H + vec3(r - 0.5, 0.0, fract(r * 13.7) - 0.5) * 0.42)), 0.0), 48.0);
-    float sparkle = step(0.92, r) * glint * 0.95 * snowAmt;
+    // Dvojvrstvý procedurální třpyt sněhových krystalků
+    vec2 cell1 = floor(vWorldPos.xz * 9.0);
+    float r1 = hash21(cell1);
+    float g1 = pow(max(dot(N, normalize(H + vec3(r1 - 0.5, 0.0, fract(r1 * 17.3) - 0.5) * 0.48)), 0.0), 54.0);
+    vec2 cell2 = floor(vWorldPos.xz * 19.0 + vec2(3.1, 7.7));
+    float r2 = hash21(cell2);
+    float g2 = pow(max(dot(N, normalize(H + vec3(r2 - 0.5, 0.0, fract(r2 * 23.1) - 0.5) * 0.55)), 0.0), 40.0);
+    float sparkle = (step(0.90, r1) * g1 * 1.15 + step(0.93, r2) * g2 * 0.85) * snowAmt;
 
-    // Oranžové dynamické světlo z majáku
+    // Dynamický oranžový maják
     vec3 bVec = uBeaconPos - vWorldPos;
     float bDist = length(bVec);
-    vec3 bLight = vec3(1.0, 0.50, 0.06) * (uBeaconInt / (1.0 + bDist * bDist * 0.085));
-    bLight *= max(dot(N, normalize(bVec)), 0.12);
+    vec3 bLight = vec3(1.0, 0.50, 0.06) * (uBeaconInt / (1.0 + bDist * bDist * 0.075));
+    bLight *= max(dot(N, normalize(bVec)), 0.14);
 
-    // Přední světlomety + zadní pracovní světlo na sněhu
+    // Pouliční lampy (teplé zlatavé kaluže světla na sněhu i asfaltu)
+    vec3 lampLight = vec3(0.0);
+    for (int i = 0; i < 4; i++) {
+        if (i < uLampCount) {
+            vec3 lv = uLamps[i] - vWorldPos;
+            float ld = length(lv);
+            float att = 1.0 / (1.0 + ld * ld * 0.055);
+            lampLight += vec3(1.0, 0.82, 0.48) * (att * 0.92 * max(dot(N, normalize(lv)), 0.15));
+        }
+    }
+
+    // Přední světlomety + zadní pracovní světlo na radlici
     vec3 headLight = vec3(0.0);
     if (uLightsOn > 0.5) {
         vec2 toP = vWorldPos.xz - uTractorPos.xz;
         float dist = length(toP);
-        if (dist > 0.5 && dist < 18.0) {
+        if (dist > 0.5 && dist < 20.0) {
             vec2 dirP = toP / dist;
             float fwdDot = dot(dirP, uTractorFwd);
-            float coneF = smoothstep(0.68, 0.95, fwdDot) * (1.0 - dist / 18.0);
-            float coneR = smoothstep(0.60, 0.92, -fwdDot) * (1.0 - min(1.0, dist / 9.5));
-            headLight = vec3(1.0, 0.95, 0.72) * (coneF * 0.75) + vec3(0.84, 0.93, 1.0) * (coneR * 0.52);
+            float coneF = smoothstep(0.66, 0.94, fwdDot) * (1.0 - dist / 20.0);
+            float coneR = smoothstep(0.56, 0.90, -fwdDot) * (1.0 - min(1.0, dist / 10.5));
+            headLight = vec3(1.0, 0.95, 0.72) * (coneF * 0.88) + vec3(0.84, 0.94, 1.0) * (coneR * 0.62);
+            sparkle += (coneF + coneR) * step(0.88, r2) * 0.42 * snowAmt;
         }
     }
 
-    vec3 col = vColor * (amb + diff + bLight + headLight) + vec3(sss * 0.6, sss * 0.8, sss) + vec3(specAsphalt + sparkle);
+    vec3 col = vColor * (amb + diff + bLight + lampLight + headLight)
+             + vec3(sss * 0.55 + fresnel * 0.7, sss * 0.78 + fresnel * 0.85, sss + fresnel)
+             + vec3(specAsphalt + sparkle);
 
-    // Lineární zimní mlha
     float fogF = clamp((vFogDepth - uFogStart) / max(1.0, uFogEnd - uFogStart), 0.0, 1.0);
     col = mix(col, uFogColor, fogF);
 
@@ -114,7 +135,7 @@ void main() {
 
 
 class EpicFX:
-    """Správce shaderů, oblohy, hor a objemových světel."""
+    """Správce GLSL shaderů, horského horizontu, slunce/měsíce a objemových světel."""
 
     def __init__(self) -> None:
         self.snow_prog = None
@@ -127,6 +148,7 @@ class EpicFX:
                 "uLightDir", "uLightColor", "uAmbientColor", "uFogColor",
                 "uFogStart", "uFogEnd", "uCamPos", "uBeaconPos", "uBeaconInt",
                 "uTime", "uLightsOn", "uTractorPos", "uTractorFwd",
+                "uLampCount", "uLamps",
             ):
                 self.uniforms[name] = glGetUniformLocation(self.snow_prog, name)
         except Exception:
@@ -135,36 +157,48 @@ class EpicFX:
         self.sky_list = self._build_mountain_horizon()
 
     def _build_mountain_horizon(self) -> int:
-        """Procedurální zasněžené horské štíty kolem celé mapy."""
         dl = glGenLists(1)
         glNewList(dl, GL_COMPILE)
-        segs = 64
+        segs = 80
         radius = 88.0
         glBegin(GL_QUAD_STRIP)
         for i in range(segs + 1):
             a = (2.0 * math.pi * i) / segs
             ca, sa = math.cos(a), math.sin(a)
-            # Kombinace harmonických vln pro přirozené hory
             h = (
-                9.5
-                + 5.2 * math.sin(a * 5.0 + 0.6)
-                + 3.4 * math.cos(a * 11.0 - 0.3)
-                + 1.8 * math.sin(a * 19.0)
+                10.5
+                + 5.6 * math.sin(a * 5.0 + 0.6)
+                + 3.6 * math.cos(a * 11.0 - 0.3)
+                + 2.1 * math.sin(a * 19.0)
             )
-            # Temnější úpatí
-            glColor3f(0.46, 0.56, 0.68)
+            glColor3f(0.44, 0.54, 0.68)
             glVertex3f(ca * radius, -0.5, sa * radius)
-            # Zasněžený hřeben
-            glColor3f(0.90, 0.94, 0.99)
-            glVertex3f(ca * (radius + 6.0), h, sa * (radius + 6.0))
+            glColor3f(0.92, 0.96, 1.0)
+            glVertex3f(ca * (radius + 6.5), h, sa * (radius + 6.5))
         glEnd()
         glEndList()
         return dl
 
-    def draw_horizon(self, sky_rgb: tuple[float, float, float]) -> None:
+    def draw_horizon(self, sky_rgb: tuple[float, float, float], dusk: float = 0.2) -> None:
         glDisable(GL_LIGHTING)
         glPushMatrix()
         glCallList(self.sky_list)
+        # Zářící zimní slunce / měsíc na obloze
+        glPushMatrix()
+        glTranslatef(42.0, 38.0 - dusk * 10.0, -72.0)
+        glEnable(GL_BLEND)
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE)
+        col = (1.0, 0.92, 0.72) if dusk < 0.4 else (0.82, 0.89, 1.0)
+        glBegin(GL_TRIANGLE_FAN)
+        glColor4f(*col, 0.95)
+        glVertex3f(0.0, 0.0, 0.0)
+        glColor4f(*col, 0.0)
+        for i in range(19):
+            a = (2.0 * math.pi * i) / 18.0
+            glVertex3f(math.cos(a) * 9.5, math.sin(a) * 9.5, 0.0)
+        glEnd()
+        glDisable(GL_BLEND)
+        glPopMatrix()
         glPopMatrix()
         glEnable(GL_LIGHTING)
 
@@ -179,12 +213,13 @@ class EpicFX:
         lights_on: bool,
         tractor_pos,
         tractor_fwd,
+        lamps: list[tuple[float, float, float]],
     ) -> bool:
         if self.snow_prog is None:
             return False
         glUseProgram(self.snow_prog)
         u = self.uniforms
-        sun_int = 0.96 - dusk * 0.55
+        sun_int = 0.98 - dusk * 0.55
         glUniform3f(u["uLightDir"], 0.45, 0.80, 0.38)
         glUniform3f(u["uLightColor"], sun_int, sun_int * 0.98, sun_int * 1.03)
         glUniform3f(u["uAmbientColor"], 0.36 - dusk * 0.14, 0.42 - dusk * 0.12, 0.50 - dusk * 0.08)
@@ -198,6 +233,17 @@ class EpicFX:
         glUniform1f(u["uLightsOn"], 1.0 if lights_on else 0.0)
         glUniform3f(u["uTractorPos"], float(tractor_pos[0]), 0.0, float(tractor_pos[1]))
         glUniform2f(u["uTractorFwd"], float(tractor_fwd[0]), float(tractor_fwd[1]))
+
+        cnt = min(4, len(lamps))
+        glUniform1i(u["uLampCount"], cnt)
+        if cnt > 0:
+            flat = []
+            for i in range(4):
+                if i < cnt:
+                    flat.extend(lamps[i])
+                else:
+                    flat.extend((0.0, -50.0, 0.0))
+            glUniform3fv(u["uLamps"], 4, flat)
         return True
 
     def unbind_shader(self) -> None:
@@ -205,7 +251,6 @@ class EpicFX:
             glUseProgram(0)
 
     def draw_contact_shadow(self, x: float, y: float, z: float, rx: float, rz: float, yaw: float = 0.0, alpha: float = 0.36) -> None:
-        """Měkký kontaktní elipsový stín na zemi pod objektem."""
         glDisable(GL_LIGHTING)
         glEnable(GL_BLEND)
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
@@ -228,10 +273,9 @@ class EpicFX:
         glEnable(GL_LIGHTING)
 
     def draw_volumetric_lights(self, tx: float, tz: float, yaw: float, beacon_on: bool, beacon_phase: float, lights_on: bool) -> None:
-        """Objemové světelné kužely světlometů, pracovního světla a záře majáku."""
         glDisable(GL_LIGHTING)
         glEnable(GL_BLEND)
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE)  # aditivní záře
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE)
         glDepthMask(GL_FALSE)
 
         glPushMatrix()
@@ -239,32 +283,29 @@ class EpicFX:
         glRotatef(-math.degrees(yaw), 0.0, 1.0, 0.0)
 
         if lights_on:
-            # Přední kužely světlometů
             for sz in (-0.30, 0.30):
                 glBegin(GL_TRIANGLES)
-                glColor4f(1.0, 0.94, 0.68, 0.24)
+                glColor4f(1.0, 0.94, 0.68, 0.26)
                 glVertex3f(1.56, 1.24, sz)
                 glColor4f(1.0, 0.92, 0.62, 0.0)
-                glVertex3f(9.2, 0.12, sz - 2.3)
-                glVertex3f(9.2, 0.12, sz + 2.3)
+                glVertex3f(10.0, 0.12, sz - 2.5)
+                glVertex3f(10.0, 0.12, sz + 2.5)
                 glEnd()
-            # Zadní pracovní světlo mířící na radlici
             glBegin(GL_TRIANGLES)
-            glColor4f(0.84, 0.94, 1.0, 0.20)
+            glColor4f(0.84, 0.94, 1.0, 0.22)
             glVertex3f(-1.42, 2.25, 0.0)
             glColor4f(0.84, 0.94, 1.0, 0.0)
-            glVertex3f(-5.8, 0.10, -2.5)
-            glVertex3f(-5.8, 0.10, 2.5)
+            glVertex3f(-6.2, 0.10, -2.7)
+            glVertex3f(-6.2, 0.10, 2.7)
             glEnd()
 
         if beacon_on:
             pulse = 0.45 + 0.55 * max(0.0, math.sin(beacon_phase))
-            # Oranžová záře kolem majáku
-            r = 0.9 + pulse * 0.7
+            r = 0.95 + pulse * 0.78
             glPushMatrix()
             glTranslatef(-0.76, 2.66, 0.38)
             glBegin(GL_TRIANGLE_FAN)
-            glColor4f(1.0, 0.56, 0.08, 0.50 * pulse)
+            glColor4f(1.0, 0.56, 0.08, 0.54 * pulse)
             glVertex3f(0.0, 0.0, 0.0)
             glColor4f(1.0, 0.45, 0.0, 0.0)
             for i in range(13):
@@ -272,7 +313,7 @@ class EpicFX:
                 glVertex3f(math.cos(a) * r, math.sin(a) * r, 0.0)
             glEnd()
             glBegin(GL_TRIANGLE_FAN)
-            glColor4f(1.0, 0.56, 0.08, 0.46 * pulse)
+            glColor4f(1.0, 0.56, 0.08, 0.48 * pulse)
             glVertex3f(0.0, 0.0, 0.0)
             glColor4f(1.0, 0.45, 0.0, 0.0)
             for i in range(13):
