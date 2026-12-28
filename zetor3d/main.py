@@ -32,6 +32,7 @@ from OpenGL.GL import *
 from OpenGL.GLU import *
 from procedural import ProceduralAssets
 from engine_fx import EpicFX
+from snow_physics import SnowPhysicsEngine
 
 
 # =============================================================================
@@ -383,34 +384,9 @@ class ZetorSnowGame3D:
         # Epic GLSL shadery, horský horizont, kontaktní stíny a objemová světla
         self.fx = EpicFX()
 
-        # Předpočítané souřadnice a indexy pro 3D síť sněhu
-        xs = np.linspace(-HALF_W, HALF_W, GRID_X, dtype=np.float32)
-        zs = np.linspace(-HALF_D, HALF_D, GRID_Z, dtype=np.float32)
-        self.gx, self.gz = np.meshgrid(xs, zs)  # (GRID_Z, GRID_X)
-        self.verts = np.zeros((GRID_Z, GRID_X, 3), dtype=np.float32)
-        self.verts[:, :, 0] = self.gx
-        self.verts[:, :, 2] = self.gz
-        self.norms = np.zeros((GRID_Z, GRID_X, 3), dtype=np.float32)
-        self.norms[:, :, 1] = 1.0
-        self.colors = np.ones((GRID_Z, GRID_X, 3), dtype=np.float32)
-
-        idx_list = []
-        for r in range(GRID_Z - 1):
-            for c in range(GRID_X - 1):
-                i0 = r * GRID_X + c
-                i1 = i0 + 1
-                i2 = i0 + GRID_X
-                i3 = i2 + 1
-                idx_list.extend([i0, i2, i1, i1, i2, i3])
-        self.indices = np.array(idx_list, dtype=np.uint32)
-
-        # Datové mřížky
-        self.snow = np.zeros((GRID_Z, GRID_X), dtype=np.float32)
-        self.tracks = np.zeros((GRID_Z, GRID_X), dtype=np.float32)
-        self.target_mask = np.zeros((GRID_Z, GRID_X), dtype=bool)
-        self.blocked_mask = np.zeros((GRID_Z, GRID_X), dtype=bool)
-        self.base_color = np.zeros((GRID_Z, GRID_X, 3), dtype=np.float32)
-        self.mesh_dirty = True
+        # Pokročilý dvouvrstvý fyzikální engine sněhu (120x80 = ~19k trojúhelníků)
+        self.snow_eng = SnowPhysicsEngine(WORLD_W, WORLD_D, grid_x=120, grid_z=80, max_snow=1.05, clean_threshold=CLEAN_THRESHOLD)
+        self.lamps: list[tuple[float, float, float]] = []
 
         # Herní stav
         self.state = "title"  # "title" | "playing" | "won"
@@ -495,69 +471,12 @@ class ZetorSnowGame3D:
         self.push_intensity = 0.0
         self.rpm = 0.0
 
-        self.tracks.fill(0.0)
-        self.target_mask.fill(False)
-        self.blocked_mask.fill(False)
-
-        # Podkladové barvy mimo silnici (zimní země / tráva pod sněhem)
-        checker = ((np.floor(self.gx * 1.4) + np.floor(self.gz * 1.4)) % 2) * 0.03
-        self.base_color[:, :, 0] = 0.22 + checker
-        self.base_color[:, :, 1] = 0.27 + checker
-        self.base_color[:, :, 2] = 0.30 + checker
-
-        # Zóny (asfalt / dlažba)
-        for zx, zz, zw, zd, ztype in self.level["zones"]:
-            m = (self.gx >= zx) & (self.gx <= zx + zw) & (self.gz >= zz) & (self.gz <= zz + zd)
-            self.target_mask |= m
-            if ztype == "asphalt":
-                noise = ((np.sin(self.gx * 3.7 + self.gz * 2.1) * 0.5 + 0.5) * 0.04)
-                self.base_color[m, 0] = 0.14 + noise[m]
-                self.base_color[m, 1] = 0.16 + noise[m]
-                self.base_color[m, 2] = 0.19 + noise[m]
-            else:
-                cobble = ((np.floor(self.gx * 2.6) + np.floor(self.gz * 2.6)) % 2) * 0.06
-                self.base_color[m, 0] = 0.24 + cobble[m]
-                self.base_color[m, 1] = 0.26 + cobble[m]
-                self.base_color[m, 2] = 0.30 + cobble[m]
-
-        # Překážky maska
-        for o in self.level["obstacles"]:
-            k = o["kind"]
-            if k in ("building", "woodpile", "island"):
-                m = (
-                    (self.gx >= o["x"] - 0.3) & (self.gx <= o["x"] + o["w"] + 0.3)
-                    & (self.gz >= o["z"] - 0.3) & (self.gz <= o["z"] + o["d"] + 0.3)
-                )
-                self.blocked_mask |= m
-            elif k == "tree":
-                r = 0.9 * o["s"]
-                m = ((self.gx - o["x"]) ** 2 + (self.gz - o["z"]) ** 2) <= r * r
-                self.blocked_mask |= m
-            elif k == "car":
-                r = 1.15
-                m = ((self.gx - o["x"]) ** 2 + (self.gz - o["z"]) ** 2) <= r * r
-                self.blocked_mask |= m
-
-        self.target_mask &= ~self.blocked_mask
-        self.target_count = max(1, int(np.sum(self.target_mask)))
-
-        # Výchozí sněhová pokrývka + závěje
-        base_snow = 0.22 + 0.04 * np.sin(self.gx * 0.35 + self.gz * 0.25) + 0.03 * np.cos(self.gx * 0.18 - self.gz * 0.42)
-        self.snow = np.where(self.target_mask, base_snow, base_snow + 0.14).astype(np.float32)
-
-        for dx, dz, rx, rz, depth in self.level["drifts"]:
-            dist2 = ((self.gx - dx) / rx) ** 2 + ((self.gz - dz) / rz) ** 2
-            bell = np.clip(1.0 - dist2, 0.0, 1.0) ** 2
-            self.snow += bell * depth
-
-        self.snow = np.clip(self.snow, 0.0, MAX_SNOW)
-
-        # Lehce ujetý sníh pod koly na startu
-        d2 = (self.gx - self.tx) ** 2 + (self.gz - self.tz) ** 2
-        self.snow = np.where(d2 < 2.2, self.snow * 0.35, self.snow)
-
-        self.mesh_dirty = True
-        self.rebuild_snow_mesh()
+        self.target_count = self.snow_eng.init_level(self.level, sx, sz)
+        self.lamps = [
+            (float(o["x"]), 4.35, float(o["z"]))
+            for o in self.level["obstacles"]
+            if o["kind"] == "lamp"
+        ]
         self.update_progress()
 
         if self.state == "playing":
@@ -606,7 +525,7 @@ class ZetorSnowGame3D:
         self.mesh_dirty = False
 
     def update_progress(self) -> None:
-        clean = int(np.sum((self.snow < CLEAN_THRESHOLD) & self.target_mask))
+        clean = self.snow_eng.count_clean()
         self.cleared_pct = int(round((clean / self.target_count) * 100))
         if self.state == "playing" and self.cleared_pct >= self.level["goal"]:
             self.state = "won"
@@ -658,69 +577,28 @@ class ZetorSnowGame3D:
         mx, mz = fx * move_sign, fz * move_sign
         is_rev = self.speed < 0
 
-        scrape_eff = 0.92 if is_rev else 0.78
-        push_dist = 0.85 if is_rev else 0.70
-
+        moved, spray_pts = self.snow_eng.apply_plow(
+            cx, cz, bx, bz, half_w, mx, mz, is_rev, self.plow_angle, self.turbo_on, dt
+        )
         side_factor = math.sin(self.plow_angle) * (-1.0 if is_rev else 1.0)
-        sx_off = bx * side_factor * 0.85
-        sz_off = bz * side_factor * 0.85
+        sx_off = bx * side_factor * 0.92
+        sz_off = bz * side_factor * 0.92
 
-        moved = 0.0
-        samples = 18
-        for s in range(samples + 1):
-            t = (s / samples) * 2.0 - 1.0
-            px = cx + bx * (t * half_w)
-            pz = cz + bz * (t * half_w)
-
-            for band in (-0.22, 0.22):
-                wx = px + mx * band
-                wz = pz + mz * band
-                gc = int(round((wx + HALF_W) / CELL_X))
-                gr = int(round((wz + HALF_D) / CELL_Z))
-                if gc < 1 or gc >= GRID_X - 1 or gr < 1 or gr >= GRID_Z - 1:
-                    continue
-                if self.blocked_mask[gr, gc]:
-                    continue
-                h = float(self.snow[gr, gc])
-                if h <= 0.02:
-                    continue
-                take = max(0.0, h - 0.015) * scrape_eff
-                self.snow[gr, gc] = h - take
-                self.tracks[gr, gc] = max(0.0, self.tracks[gr, gc] - 0.45)
-                moved += take
-                self.mesh_dirty = True
-
-                # Kam sníh nahrnout -> skutečné 3D mantinely!
-                tx = wx + mx * push_dist + sx_off
-                tz = wz + mz * push_dist + sz_off
-                tc = max(1, min(GRID_X - 2, int(round((tx + HALF_W) / CELL_X))))
-                tr = max(1, min(GRID_Z - 2, int(round((tz + HALF_D) / CELL_Z))))
-                if not self.blocked_mask[tr, tc]:
-                    dep = take * 0.90
-                    if self.snow[tr, tc] < MAX_SNOW - 0.12:
-                        self.snow[tr, tc] = min(MAX_SNOW, self.snow[tr, tc] + dep * 0.72)
-                    # Rozlití do stran
-                    bias = 1 if (t + side_factor * 0.9) >= 0 else -1
-                    nc = max(1, min(GRID_X - 2, tc + int(round(bx * bias))))
-                    nr = max(1, min(GRID_Z - 2, tr + int(round(bz * bias))))
-                    if not self.blocked_mask[nr, nc]:
-                        self.snow[nr, nc] = min(MAX_SNOW, self.snow[nr, nc] + dep * 0.32)
-
-            # 3D odlétávající sníh z radlice
-            if moved > 0.08 and random.random() < (0.35 if is_rev else 0.18):
-                vx = mx * random.uniform(1.8, 3.6) + sx_off * 2.2 + random.uniform(-0.8, 0.8)
-                vy = random.uniform(1.1, 2.5)
-                vz = mz * random.uniform(1.8, 3.6) + sz_off * 2.2 + random.uniform(-0.8, 0.8)
-                self.spray.append([px, 0.25, pz, vx, vy, vz, 0.45, 0.45, random.uniform(0.08, 0.15)])
+        if moved > 0.06:
+            for px, pz, edge in spray_pts:
+                chance = (0.28 + edge * 0.28) if is_rev else (0.14 + edge * 0.16)
+                if random.random() < chance:
+                    vx = mx * random.uniform(1.8, 3.8) + sx_off * 2.6 + random.uniform(-0.8, 0.8)
+                    vy = random.uniform(1.2, 2.8) + edge * 0.8
+                    vz = mz * random.uniform(1.8, 3.8) + sz_off * 2.6 + random.uniform(-0.8, 0.8)
+                    self.spray.append([px, 0.26, pz, vx, vy, vz, 0.48, 0.48, random.uniform(0.08, 0.16)])
 
         if moved > 0.02:
-            self.push_intensity = min(1.3, moved * 0.42)
-            # Přirozený odpor těžkého sněhu (Shift / 4x4 turbo jej překoná lépe)
-            res = 0.008 if self.turbo_on else 0.015
+            self.push_intensity = min(1.35, moved * 0.42)
+            res = 0.008 if self.turbo_on else 0.014
             self.speed *= max(0.84, 1.0 - moved * res * dt * 6.0)
-            self.cam_shake = min(0.18, self.cam_shake + moved * 0.008)
+            self.cam_shake = min(0.18, self.cam_shake + moved * 0.007)
         elif abs(self.speed) > 2.4 and random.random() < 0.35:
-            # Jiskry od ocelového břitu na holém asfaltu
             st = random.uniform(-half_w, half_w)
             spx = cx + bx * st
             spz = cz + bz * st
@@ -729,24 +607,16 @@ class ZetorSnowGame3D:
     def leave_tracks(self) -> None:
         fx, fz = math.cos(self.yaw), math.sin(self.yaw)
         px, pz = -fz, fx
-        for ox, oz in [(-0.85, -0.82), (-0.85, 0.82), (0.95, -0.62), (0.95, 0.62)]:
+        for ox, oz, heavy in [(-0.85, -0.82, True), (-0.85, 0.82, True), (0.95, -0.62, False), (0.95, 0.62, False)]:
             wx = self.tx + fx * ox + px * oz
             wz = self.tz + fz * ox + pz * oz
-            gc = int(round((wx + HALF_W) / CELL_X))
-            gr = int(round((wz + HALF_D) / CELL_Z))
-            if 0 <= gc < GRID_X and 0 <= gr < GRID_Z:
-                if self.snow[gr, gc] > 0.04:
-                    self.tracks[gr, gc] = min(1.0, self.tracks[gr, gc] + 0.55)
-                    self.snow[gr, gc] = max(0.03, self.snow[gr, gc] * 0.94)
-                    self.mesh_dirty = True
+            self.snow_eng.stamp_wheel_track(wx, wz, px, pz, heavy=heavy)
 
     # -------------------------------------------------------------------------
     # Update herní smyčky
     # -------------------------------------------------------------------------
     def sample_snow_height(self, wx: float, wz: float) -> float:
-        gc = max(0, min(GRID_X - 1, int(round((wx + HALF_W) / CELL_X))))
-        gr = max(0, min(GRID_Z - 1, int(round((wz + HALF_D) / CELL_Z))))
-        return float(self.snow[gr, gc])
+        return self.snow_eng.sample_height(wx, wz)
 
     def update(self, dt: float) -> None:
         self.sim_time += dt
@@ -867,14 +737,9 @@ class ZetorSnowGame3D:
 
         self.apply_plow(dt)
 
-        # Jemné postupné sněžení
-        if self.level["snow_rate"] > 0:
-            rr = np.random.randint(1, GRID_Z - 1, 14)
-            cc = np.random.randint(1, GRID_X - 1, 14)
-            mask = ~self.blocked_mask[rr, cc] & (self.snow[rr, cc] < 0.42)
-            self.snow[rr[mask], cc[mask]] += self.level["snow_rate"]
-            if np.any(mask):
-                self.mesh_dirty = True
+        # Jemné postupné sněžení + reálná relaxace svahů (lavinové přesypávání)
+        self.snow_eng.add_snowfall(self.level["snow_rate"], count=18)
+        self.snow_eng.relax_step(dt)
 
         # Kouř z výfuku
         self.smoke_timer -= dt
@@ -915,8 +780,8 @@ class ZetorSnowGame3D:
                 sp[1] = max(0.03, sp[1] + sp[4] * dt)
                 sp[2] += sp[5] * dt
 
-        if self.mesh_dirty:
-            self.rebuild_snow_mesh()
+        if self.snow_eng.dirty:
+            self.snow_eng.rebuild_mesh()
 
         self.progress_timer += dt
         if self.progress_timer > 0.25:
@@ -1006,7 +871,7 @@ class ZetorSnowGame3D:
             glDisable(GL_LIGHT1)
 
         # 1. Zasněžený horský horizont + okolní zimní rovina
-        self.fx.draw_horizon(self.level["sky"])
+        self.fx.draw_horizon(self.level["sky"], dusk)
         glColor3f(0.84, 0.89, 0.95)
         glBegin(GL_QUADS)
         glNormal3f(0, 1, 0)
@@ -1023,14 +888,15 @@ class ZetorSnowGame3D:
         used_shader = self.fx.bind_snow_shader(
             self.cam_pos, b_pos, b_pulse * 1.45, self.level["sky"],
             dusk, self.sim_time, self.lights_on, (self.tx, self.tz), (fx_v, fz_v),
+            self.lamps,
         )
         glEnableClientState(GL_VERTEX_ARRAY)
         glEnableClientState(GL_NORMAL_ARRAY)
         glEnableClientState(GL_COLOR_ARRAY)
-        glVertexPointer(3, GL_FLOAT, 0, self.verts)
-        glNormalPointer(GL_FLOAT, 0, self.norms)
-        glColorPointer(3, GL_FLOAT, 0, self.colors)
-        glDrawElements(GL_TRIANGLES, len(self.indices), GL_UNSIGNED_INT, self.indices)
+        glVertexPointer(3, GL_FLOAT, 0, self.snow_eng.verts)
+        glNormalPointer(GL_FLOAT, 0, self.snow_eng.norms)
+        glColorPointer(3, GL_FLOAT, 0, self.snow_eng.colors)
+        glDrawElements(GL_TRIANGLES, len(self.snow_eng.indices), GL_UNSIGNED_INT, self.snow_eng.indices)
         glDisableClientState(GL_COLOR_ARRAY)
         glDisableClientState(GL_NORMAL_ARRAY)
         glDisableClientState(GL_VERTEX_ARRAY)
@@ -1395,17 +1261,18 @@ class ZetorSnowGame3D:
             mm_w, mm_h = 168, 112
             mm = pygame.Rect(w - mm_w - 16, h - mm_h - 16, mm_w, mm_h)
             self._draw_panel(surf, mm, (10, 18, 28, 220), (186, 218, 255, 90), radius=12)
-            for r in range(0, GRID_Z, 2):
-                py = mm.y + 6 + int((r / GRID_Z) * (mm_h - 12))
-                for c in range(0, GRID_X, 2):
-                    px = mm.x + 6 + int((c / GRID_X) * (mm_w - 12))
-                    if self.blocked_mask[r, c]:
+            gz, gx = self.snow_eng.grid_z, self.snow_eng.grid_x
+            for r in range(0, gz, 2):
+                py = mm.y + 6 + int((r / gz) * (mm_h - 12))
+                for c in range(0, gx, 2):
+                    px = mm.x + 6 + int((c / gx) * (mm_w - 12))
+                    if self.snow_eng.blocked_mask[r, c]:
                         col = (130, 58, 48, 255)
-                    elif self.target_mask[r, c]:
-                        col = (34, 197, 94, 255) if self.snow[r, c] < CLEAN_THRESHOLD else (200, 220, 245, 210)
+                    elif self.snow_eng.target_mask[r, c]:
+                        col = (34, 197, 94, 255) if self.snow_eng.total[r, c] < CLEAN_THRESHOLD else (200, 220, 245, 210)
                     else:
                         col = (70, 92, 118, 140)
-                    surf.fill(col, (px, py, 4, 4))
+                    surf.fill(col, (px, py, 3, 3))
             zx = mm.x + 6 + int(((self.tx + HALF_W) / WORLD_W) * (mm_w - 12))
             zz = mm.y + 6 + int(((self.tz + HALF_D) / WORLD_D) * (mm_h - 12))
             pygame.draw.circle(surf, (239, 68, 68, 255), (zx, zz), 5)
