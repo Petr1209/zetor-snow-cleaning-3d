@@ -1,0 +1,8 @@
+# Build / temporary files
+zetor3d/build*/
+zetor3d/*.spec
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.exe
